@@ -4,7 +4,9 @@ compatibility_date = "2026-11-01"
 workers_dev = true
 
 [triggers]
-crons = ["*/5 * * * *"]
+# */5 — быстрый проход каждые 5 минут; 12 3 — суточный полный проход по API (UTC).
+# У GitHub cron расписание троттлится и опаздывает на часы, у Cloudflare — нет.
+crons = ["*/5 * * * *", "12 3 * * *"]
 
 [observability]
 enabled = true

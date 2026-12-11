@@ -4,6 +4,11 @@
 (`monitor.yml`, ветка `main`). Прогон по-прежнему идёт на раннере GitHub,
 но расписание больше не зависит от мака и от планировщика GitHub.
 
+Второй cron `12 3 * * *` (UTC) запускает суточный **полный** проход
+(`inputs: {pass: "full"}`). Это важно: GitHub cron троттлится и опаздывает
+на часы, из-за чего суточный `monitor_perm.py` без `--quick` мог
+не выполняться вообще. Cloudflare соблюдает расписание точно.
+
 ## Что нужно
 
 - Аккаунт Cloudflare (бесплатный тариф).
@@ -17,11 +22,12 @@
 2. Имя: `perm-monitor-cron`. Вставить код из `src/index.js`, Deploy.
 3. Settings → Variables and Secrets → Add → **Secret**, имя `GH_TOKEN`,
    значение — PAT.
-4. Settings → Triggers → Cron Triggers → добавить `*/5 * * * *`.
+4. Settings → Triggers → Cron Triggers → добавить **оба**:
+   `*/5 * * * *` и `12 3 * * *`.
 5. Проверить `https://perm-monitor-cron.<аккаунт>.workers.dev/` —
    должно вернуться `perm-monitor cron worker: configured`.
 6. В логах Worker'а (Observability) раз в 5 минут появляется
-   `dispatch ok: 204`.
+   `dispatch ok: 204 pass=quick`, раз в сутки — `pass=full`.
 
 ## Вариант B — через wrangler (нужен Node.js)
 

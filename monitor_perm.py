@@ -32,6 +32,9 @@ TG_CHAT_IDS = [x.strip() for x in os.environ.get("TG_CHAT_IDS", "").split(",") i
 # Кому можно слать карточки и приветствие: владелец + явно разрешённые чаты.
 RECIPIENTS = list(dict.fromkeys(([TG_CHAT_ID] if TG_CHAT_ID else []) + TG_CHAT_IDS))
 
+# Причины, по которым Telegram не принял сообщение.
+SEND_FAILURES = []
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 API_URL = "https://xn--80az8a.xn--d1aqf.xn--p1ai/%D1%81%D0%B5%D1%80%D0%B2%D0%B8%D1%81%D1%8B/api/kn/object"
 REGION_CODE = 59
@@ -166,14 +169,28 @@ def send_telegram(text, chat_id=None):
     """Сообщение в Telegram. Фото не шлём: parse_mode=HTML, название ЖК жирным."""
     chat_id = chat_id or (RECIPIENTS[0] if RECIPIENTS else "")
     if not TG_TOKEN or not chat_id:
-        return  # уведомления не настроены — тихо пропускаем
+        return False  # уведомления не настроены — тихо пропускаем
     resp = tg_api("sendMessage", {"chat_id": chat_id, "text": text[:4000],
                                   "parse_mode": "HTML",
                                   "disable_web_page_preview": "true"})
     if resp and resp.get("ok"):
         print("Telegram: message_id", resp.get("result", {}).get("message_id"))
-    else:
-        print("Telegram error:", (resp or {}).get("description"))
+        return True
+    reason = (resp or {}).get("description") or "нет ответа от Telegram"
+    print("Telegram error:", reason)
+    SEND_FAILURES.append(reason)
+    return False
+
+def fail_if_send_errors():
+    """Провал шага, если хоть одно сообщение не ушло.
+
+    Иначе протухший токен или 403 от Telegram оставляют прогон зелёным,
+    и поломка отправки выглядит как «новых объектов нет».
+    """
+    if SEND_FAILURES:
+        print(f"ОШИБКА: сообщений не отправлено — {len(SEND_FAILURES)}; "
+              f"первая причина: {SEND_FAILURES[0]}")
+        sys.exit(1)
 
 def load_tg_state():
     try:
@@ -293,11 +310,13 @@ def main():
         print(f"тест: последняя новостройка ID {o['objId']}: {o.get('objAddr')}")
         send_telegram("Тест из CI — так будет выглядеть карточка:\n\n" + card_text([o]))
         print("тест отправлен")
+        fail_if_send_errors()
         return
 
     if "--test-greeting" in sys.argv:
         send_telegram(greeting_text())
         print("приветствие отправлено")
+        fail_if_send_errors()
         return
 
     handle_updates()
@@ -331,6 +350,7 @@ def main():
 
     # Корпуса одной новостройки — одна запись: группируем по застройщику, названию и адресу.
     groups = {}
+    undelivered = set()   # группы, чью карточку не удалось отправить
     for i in new_ids:
         o = by_id[i]
         groups.setdefault(group_key(o), []).append(o)
@@ -361,19 +381,28 @@ def main():
             for g in records:
                 print(f"  {group_line(g)}")
             for g in records[:10]:
+                before = len(SEND_FAILURES)
                 for chat in RECIPIENTS:
                     send_telegram(card_text(g), chat_id=chat)
+                # Не доставленную карточку не помечаем отправленной:
+                # иначе следующая попытка уже не увидит объект.
+                if len(SEND_FAILURES) > before:
+                    undelivered.add(group_key(g[0]))
         else:
             tail = "" if quick else f" Всего в Пермском крае: {len(perm)}"
             print(f"[{now}] Новых объектов нет.{tail}")
         if quiet:
             print(f"[{now}] Новых корпусов в известных новостройках: {quiet} — не показываю")
 
-    seen |= current_ids
+    # Состояние сохраняем только по доставленным новостройкам,
+    # чтобы провал отправки повторился в следующем прогоне, а не потерялся.
+    retry_ids = {o["objId"] for k, g in groups.items() if k in undelivered for o in g}
+    seen |= (current_ids - retry_ids)
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted(seen), f, ensure_ascii=False)
-    known |= {group_key(o) for o in perm}
+    known |= {group_key(o) for o in perm if o["objId"] not in retry_ids}
     save_seen_groups(known)
+    fail_if_send_errors()
 
 if __name__ == "__main__":
     main()

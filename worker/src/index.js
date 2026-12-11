@@ -3,10 +3,20 @@ const WORKFLOW = "monitor.yml";
 const REF = "main";
 const API = `https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches`;
 
-async function dispatch(env) {
+// Cloudflare отдаёт в controller.cron ту самую строку, что стоит в wrangler.toml.
+// Всё, что не совпало с суточной, считаем быстрым проходом.
+const FULL_CRON = "12 3 * * *";
+
+async function dispatch(env, pass) {
   if (!env.GH_TOKEN) {
     console.error("GH_TOKEN is not configured");
     return;
+  }
+
+  // pass=full запускает полный проход по API, иначе workflow берёт --quick.
+  const body = { ref: REF };
+  if (pass) {
+    body.inputs = { pass };
   }
 
   let resp;
@@ -20,7 +30,7 @@ async function dispatch(env) {
         "User-Agent": "perm-monitor-cron-worker",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ ref: REF }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(10000),
     });
   } catch (err) {
@@ -34,12 +44,13 @@ async function dispatch(env) {
     return;
   }
 
-  console.log(`dispatch ok: ${resp.status}`);
+  console.log(`dispatch ok: ${resp.status} pass=${pass ?? "quick"}`);
 }
 
 export default {
-  async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(dispatch(env));
+  async scheduled(controller, env, ctx) {
+    const pass = controller.cron === FULL_CRON ? "full" : "quick";
+    ctx.waitUntil(dispatch(env, pass));
   },
 
   async fetch(request, env) {
