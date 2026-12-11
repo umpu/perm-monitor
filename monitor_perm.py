@@ -165,11 +165,22 @@ def tg_api(method, params=None, timeout=15):
     except Exception as e:
         return {"ok": False, "description": str(e)}
 
-def send_telegram(text, chat_id=None):
-    """Сообщение в Telegram. Фото не шлём: parse_mode=HTML, название ЖК жирным."""
+def send_telegram(text, chat_id=None, count_failure=True):
+    """Сообщение в Telegram. Фото не шлём: parse_mode=HTML, название ЖК жирным.
+
+    count_failure=False — служебные ответы (приветствие, «бот приватный»):
+    их провал не должен ронять прогон мониторинга.
+    """
     chat_id = chat_id or (RECIPIENTS[0] if RECIPIENTS else "")
-    if not TG_TOKEN or not chat_id:
-        return False  # уведомления не настроены — тихо пропускаем
+    if not TG_TOKEN:
+        return False  # токена нет вовсе — локальный запуск без уведомлений
+    if not chat_id:
+        # Токен есть, а слать некуда — это поломка конфигурации, а не «тишина».
+        msg = "TG_CHAT_ID не задан, а TG_TOKEN задан"
+        print("Telegram error:", msg)
+        if count_failure:
+            SEND_FAILURES.append(msg)
+        return False
     resp = tg_api("sendMessage", {"chat_id": chat_id, "text": text[:4000],
                                   "parse_mode": "HTML",
                                   "disable_web_page_preview": "true"})
@@ -178,7 +189,8 @@ def send_telegram(text, chat_id=None):
         return True
     reason = (resp or {}).get("description") or "нет ответа от Telegram"
     print("Telegram error:", reason)
-    SEND_FAILURES.append(reason)
+    if count_failure:
+        SEND_FAILURES.append(reason)
     return False
 
 def fail_if_send_errors():
@@ -255,16 +267,17 @@ def handle_updates():
         if not chat_id:
             continue
         if chat_id not in allowed:
-            send_telegram("Этот бот приватный.", chat_id=chat_id)
+            send_telegram("Этот бот приватный.", chat_id=chat_id, count_failure=False)
             if chat_id not in strangers:
                 strangers.add(chat_id)
                 send_telegram("Незнакомый чат написал боту: " + who_msg(msg) +
                               f"\nid {chat_id}. Ответил «Этот бот приватный».\n"
-                              "Если это ваш человек — пришлите id, добавлю в TG_CHAT_IDS.")
+                              "Если это ваш человек — пришлите id, добавлю в TG_CHAT_IDS.",
+                              count_failure=False)
             continue
         cmd = text.split()[0].split("@")[0] if text else ""
         if cmd == "/start":
-            send_telegram(greeting_text(), chat_id=chat_id)
+            send_telegram(greeting_text(), chat_id=chat_id, count_failure=False)
     st["strangers"] = sorted(strangers)
     save_tg_state(st)
 
@@ -329,6 +342,7 @@ def main():
         sys.exit(1)
     if not all_objects:
         print("API вернул пустой список.")
+        fail_if_send_errors()
         return
 
     seen = load_seen()
