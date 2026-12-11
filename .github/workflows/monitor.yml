@@ -26,6 +26,7 @@ permissions:
 concurrency:
   group: perm-monitor
   cancel-in-progress: false
+  queue: max   # иначе queue=single: quick в 03:15 отменяет ожидающий full из 03:12
 
 jobs:
   check:
@@ -70,12 +71,32 @@ jobs:
           git config user.name "perm-monitor"
           git config user.email "perm-monitor@users.noreply.github.com"
           git add seen_ids.json seen_groups.json found_objects.txt tg_state.json
-          if git diff --cached --quiet; then
+          if git diff --cached --quiet && git diff --quiet; then
             echo "Изменений нет"
             exit 0
           fi
-          git commit -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')"
-          git push
+          git commit -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')" || true
+          # Прогоны идут очередью и могут опираться на устаревший main.
+          # Свежий main подтягиваем, состояние объединяем по смыслу:
+          # rebase здесь даёт конфликт в JSON, а «взять чужое» теряет объекты
+          # и они приходят в Telegram повторно.
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main || { sleep 5; continue; }
+            git reset --soft origin/main || true
+            python3 .github/merge_state.py || true
+            git add seen_ids.json seen_groups.json found_objects.txt tg_state.json
+            if git diff --cached --quiet; then
+              echo "После объединения изменений нет"
+              exit 0
+            fi
+            git commit -q -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')" || true
+            if git push -q origin HEAD:main; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "ОШИБКА: не удалось сохранить состояние после 5 попыток"
+          exit 1
 
       - name: Пульс (раз в сутки)
         run: |
@@ -84,6 +105,13 @@ jobs:
           if [ $((now - last)) -gt 79200 ]; then
             date -u '+%Y-%m-%dT%H:%M:%SZ' > heartbeat.txt
             git add heartbeat.txt
-            git commit -m "пульс"
-            git push
+            git commit -q -m "пульс" || exit 0
+            for i in 1 2 3 4 5; do
+              git fetch -q origin main || { sleep 5; continue; }
+              git rebase -q origin/main && git push -q origin HEAD:main && exit 0
+              git rebase --abort 2>/dev/null || true
+              sleep 5
+            done
+            echo "ОШИБКА: пульс не отправлен"
+            exit 1
           fi

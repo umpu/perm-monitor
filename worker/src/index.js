@@ -3,9 +3,11 @@ const WORKFLOW = "monitor.yml";
 const REF = "main";
 const API = `https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches`;
 
-// Cloudflare отдаёт в controller.cron ту самую строку, что стоит в wrangler.toml.
-// Всё, что не совпало с суточной, считаем быстрым проходом.
-const FULL_CRON = "12 3 * * *";
+// Cloudflare отдаёт в controller.cron ту самую строку, что стоит в wrangler.toml,
+// посимвольно, без нормализации. Быстрым считаем только пятиминутный проход,
+// а всё остальное — суточным полным. Так опечатка в дашборде (лишний пробел
+// или 0 12 3 * * *) не приводит к тихой потере ежедневного прохода.
+const QUICK_CRON = "*/5 * * * *";
 
 async function dispatch(env, pass) {
   if (!env.GH_TOKEN) {
@@ -49,7 +51,10 @@ async function dispatch(env, pass) {
 
 export default {
   async scheduled(controller, env, ctx) {
-    const pass = controller.cron === FULL_CRON ? "full" : "quick";
+    const pass = controller.cron === QUICK_CRON ? "quick" : "full";
+    if (controller.cron !== QUICK_CRON && controller.cron !== "12 3 * * *") {
+      console.warn(`неизвестный cron ${JSON.stringify(controller.cron)} — считаю его суточным полным`);
+    }
     ctx.waitUntil(dispatch(env, pass));
   },
 
