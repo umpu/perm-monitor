@@ -10,6 +10,7 @@
 """
 import os
 import sys
+import time
 import unittest
 
 # Корень репозитория в sys.path (при запуске из любого каталога).
@@ -39,8 +40,8 @@ class FloodGuardTest(unittest.TestCase):
         m.MAX_CARDS_PER_RUN = 10
         m.TG_TOKEN = "test-token"
         m.TG_CHAT_ID = "owner"
-        m._TG_STATE = {"offset": 0, "strangers": [],
-                       "invalid_recipients": [], "send_history": {}, "alerts": {}}
+        m._TG_STATE = {"offset": 0, "strangers": [], "invalid_recipients": [],
+                       "invalid_since": {}, "send_history": {}, "alerts": {}}
         self.calls = []
 
     def tearDown(self):
@@ -155,6 +156,49 @@ class FloodGuardTest(unittest.TestCase):
         self.assertEqual(ra, 7)
         self.assertEqual(m.classify_telegram({"ok": False, "error_code": 502,
                          "description": "Bad Gateway"})[0], "transient")
+
+    # (f) помеченный чат НЕ повторяется до истечения TTL -------------------
+    def test_invalid_not_retried_before_ttl(self):
+        obj = make_obj(10)
+        recs = [obj]
+        self._install_sender({"346753965": ("ok", 1, None)})  # если вызовут — увидим
+        st = m.tg_state()
+        now = time.time()
+        st["invalid_recipients"] = ["346753965"]
+        st["invalid_since"] = {"346753965": now}        # помечен только что
+        undelivered, skipped = m.deliver_and_classify([recs], ["346753965"], st)
+        self.assertEqual(self._card_calls("346753965"), [], "до TTL повтора быть не должно")
+        self.assertIn("346753965", st["invalid_recipients"])
+        self.assertIn("346753965", st["invalid_since"])
+
+    # (g) после TTL повторяется; успех снимает из invalid -----------------
+    def test_invalid_retried_after_ttl_and_cleared_on_ok(self):
+        obj = make_obj(11)
+        recs = [obj]
+        self._install_sender({"346753965": ("ok", 55, None)})
+        st = m.tg_state()
+        st["invalid_recipients"] = ["346753965"]
+        st["invalid_since"] = {"346753965": time.time() - m.INVALID_RETRY_S - 60}
+        undelivered, skipped = m.deliver_and_classify([recs], ["346753965"], st)
+        self.assertEqual(len(self._card_calls("346753965")), 1, "после TTL — ровно одна попытка")
+        self.assertNotIn("346753965", st["invalid_recipients"], "успех снимает из invalid")
+        self.assertNotIn("346753965", st["invalid_since"])
+        self.assertEqual(undelivered, set())
+
+    # (h) после TTL снова permanent → одна попытка, снова помечен с новым since
+    def test_invalid_retried_after_ttl_still_permanent(self):
+        obj = make_obj(12)
+        recs = [obj]
+        self._install_sender({"owner": ("ok", 1, None),
+                              "346753965": ("permanent", "Bad Request: chat not found", None)})
+        st = m.tg_state()
+        old = time.time() - m.INVALID_RETRY_S - 60
+        st["invalid_recipients"] = ["346753965"]
+        st["invalid_since"] = {"346753965": old}
+        undelivered, skipped = m.deliver_and_classify([recs], ["346753965"], st)
+        self.assertEqual(len(self._card_calls("346753965")), 1, "одна попытка после TTL")
+        self.assertIn("346753965", st["invalid_recipients"])
+        self.assertGreater(st["invalid_since"]["346753965"], old, "since обновлён на now")
 
 
 if __name__ == "__main__":

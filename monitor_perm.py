@@ -44,6 +44,7 @@ MAX_SENDS_PER_RUN_PER_CHAT = 5     # не более N карточек одно
 MAX_SENDS_PER_HOUR_PER_CHAT = 20   # не более N карточек одному чату за скользящий час
 MAX_CARDS_PER_RUN = 10             # не более N карточек за один прогон
 ALERT_COOLDOWN_S = 6 * 3600        # один и тот же алерт — не чаще раза в 6 часов
+INVALID_RETRY_S = 6 * 3600         # невалидный чат перепроверяем раз в TTL (≥ cooldown)
 RETRY_AFTER_MAX_SLEEP = 30         # максимум ожидания по 429-retry_after
 SEND_SPACING_S = float(os.environ.get("SEND_SPACING_S", "1"))   # пауза между отправками в чат (1/с)
 SEND_RETRY_SLEEP = float(os.environ.get("SEND_RETRY_SLEEP", "1"))
@@ -268,6 +269,7 @@ def tg_state():
     if _TG_STATE is None:
         st = load_tg_state()
         st.setdefault("invalid_recipients", [])
+        st.setdefault("invalid_since", {})
         st.setdefault("send_history", {})
         st.setdefault("alerts", {})
         _TG_STATE = st
@@ -317,9 +319,17 @@ def deliver_card(text, recipients, st):
     transient = False
     capped = False
     invalid = set(st["invalid_recipients"])
+    since = st["invalid_since"]
+    now = time.time()
     for chat in recipients:
         if chat in invalid:
-            continue
+            # Самолечение: невалидный чат перепроверяем раз в INVALID_RETRY_S.
+            if now - float(since.get(chat, 0)) > INVALID_RETRY_S:
+                invalid.discard(chat)
+                since.pop(chat, None)
+                print(f"Telegram retry invalid: {chat}")
+            else:
+                continue
         if not budget_allows(st, chat):
             capped = True
             print(f"Telegram cap: {chat} — потолок отправок за окно")
@@ -335,11 +345,14 @@ def deliver_card(text, recipients, st):
         kind, detail, _ = _tg_send(text, chat)
         if kind == "ok":
             delivered = True
+            invalid.discard(chat)
+            since.pop(chat, None)
             record_send(st, chat)
             print("Telegram: message_id", detail)
         elif kind == "permanent":
             if chat not in invalid:
                 invalid.add(chat)
+                since[chat] = now
                 alert_once(st, f"bad_chat:{chat}",
                            "Мониторинг новостроек: постоянный сбой отправки в чат "
                            f"{chat}: {detail}. Чат помечен невалидным и пропущен; "
@@ -349,6 +362,7 @@ def deliver_card(text, recipients, st):
             transient = True
             print(f"Telegram transient: {chat} — {detail}")
     st["invalid_recipients"] = sorted(invalid)
+    st["invalid_since"] = {k: v for k, v in since.items() if k in invalid}
     return {"delivered": delivered, "transient": transient, "capped": capped}
 
 
