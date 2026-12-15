@@ -32,8 +32,30 @@ TG_CHAT_IDS = [x.strip() for x in os.environ.get("TG_CHAT_IDS", "").split(",") i
 # Кому можно слать карточки и приветствие: владелец + явно разрешённые чаты.
 RECIPIENTS = list(dict.fromkeys(([TG_CHAT_ID] if TG_CHAT_ID else []) + TG_CHAT_IDS))
 
-# Причины, по которым Telegram не принял сообщение.
+# Временные (сетевые / 5xx / 429) провалы отправки — только они валят прогон.
+# Постоянный отказ конкретного чата (chat not found, бот заблокирован/кикнут)
+# провалом прогона НЕ считается: получатель помечается невалидным и пропускается.
 SEND_FAILURES = []
+
+# --- Защита от лавины сообщений ---------------------------------------------
+# Потолки выбраны консервативно под лимиты Telegram (1 сообщение/с на чат,
+# 20/мин в группе, ~30/с массово) — держим заведомо ниже.
+MAX_SENDS_PER_RUN_PER_CHAT = 5     # не более N карточек одному чату за прогон
+MAX_SENDS_PER_HOUR_PER_CHAT = 20   # не более N карточек одному чату за скользящий час
+MAX_CARDS_PER_RUN = 10             # не более N карточек за один прогон
+ALERT_COOLDOWN_S = 6 * 3600        # один и тот же алерт — не чаще раза в 6 часов
+RETRY_AFTER_MAX_SLEEP = 30         # максимум ожидания по 429-retry_after
+SEND_SPACING_S = float(os.environ.get("SEND_SPACING_S", "1"))   # пауза между отправками в чат (1/с)
+SEND_RETRY_SLEEP = float(os.environ.get("SEND_RETRY_SLEEP", "1"))
+# Постоянные причины отказа конкретного получателя (ретраить бессмысленно).
+PERMANENT_MARKERS = (
+    "chat not found", "bot was blocked", "bot was kicked", "bot was banned",
+    "user is deactivated", "chat_id is empty", "peer_id_invalid", "peer invalid",
+    "have no rights to send", "not enough rights",
+)
+RUN_COUNTS = {}   # счётчик отправок за текущий прогон: chat -> n
+LAST_SEND = {}    # время последней отправки в чат за прогон (для 1/с)
+_TG_STATE = None  # кэш tg_state.json: offset, strangers, invalid_recipients, send_history, alerts
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 API_URL = "https://xn--80az8a.xn--d1aqf.xn--p1ai/%D1%81%D0%B5%D1%80%D0%B2%D0%B8%D1%81%D1%8B/api/kn/object"
@@ -165,39 +187,197 @@ def tg_api(method, params=None, timeout=15):
     except Exception as e:
         return {"ok": False, "description": str(e)}
 
-def send_telegram(text, chat_id=None, count_failure=True):
-    """Сообщение в Telegram. Фото не шлём: parse_mode=HTML, название ЖК жирным.
+def classify_telegram(resp, exc=None):
+    """Разложить отказ Telegram на постоянный и временный.
 
-    count_failure=False — служебные ответы (приветствие, «бот приватный»):
-    их провал не должен ронять прогон мониторинга.
+    Возвращает (kind, detail, retry_after), kind ∈ {"ok","permanent","transient"}.
+    """
+    if exc is not None:
+        return ("transient", str(exc), None)
+    if resp and resp.get("ok"):
+        return ("ok", resp.get("result", {}).get("message_id"), None)
+    resp = resp or {}
+    desc = resp.get("description") or "нет ответа от Telegram"
+    low = str(desc).lower()
+    retry_after = (resp.get("parameters") or {}).get("retry_after")
+    code = resp.get("error_code")
+    if retry_after is not None or code == 429:
+        return ("transient", desc, retry_after)      # flood control — временно, по retry_after
+    if isinstance(code, int) and 500 <= code < 600:
+        return ("transient", desc, None)             # сбой на стороне Telegram
+    if any(m in low for m in PERMANENT_MARKERS):
+        return ("permanent", desc, None)             # чат невалиден / бот заблокирован
+    if code == 403:
+        return ("permanent", desc, None)
+    if code == 400:
+        return ("permanent", desc, None)             # bad request: повтор не поможет
+    return ("transient", desc, None)                 # прочее считаем временным
+
+
+def _tg_send(text, chat_id, timeout=15):
+    """Одна отправка sendMessage. Возвращает (kind, detail, retry_after).
+
+    Без токена (локальный прогон) считаем доставленным, чтобы не крутить ретраи.
+    При 429 — один ограниченный повтор после retry_after.
+    """
+    if not TG_TOKEN:
+        return ("ok", None, None)
+    payload = {"chat_id": chat_id, "text": str(text)[:4000],
+               "parse_mode": "HTML", "disable_web_page_preview": "true"}
+    kind, detail, retry_after = classify_telegram(tg_api("sendMessage", payload, timeout=timeout))
+    if kind == "transient" and retry_after and SEND_RETRY_SLEEP > 0:
+        wait = min(float(retry_after), RETRY_AFTER_MAX_SLEEP)
+        if 0 < wait <= RETRY_AFTER_MAX_SLEEP:
+            time.sleep(wait)
+            kind, detail, retry_after = classify_telegram(
+                tg_api("sendMessage", payload, timeout=timeout))
+    return (kind, detail, retry_after)
+
+
+def send_telegram(text, chat_id=None, count_failure=True):
+    """Простое сообщение (приветствие, «бот приватный», тест).
+
+    Временный провал при count_failure=True попадает в SEND_FAILURES (валят прогон);
+    постоянный отказ чата прогон не валит.
     """
     chat_id = chat_id or (RECIPIENTS[0] if RECIPIENTS else "")
     if not TG_TOKEN:
-        return False  # токена нет вовсе — локальный запуск без уведомлений
+        return False  # токена нет — локальный запуск без уведомлений
     if not chat_id:
-        # Токен есть, а слать некуда — это поломка конфигурации, а не «тишина».
         msg = "TG_CHAT_ID не задан, а TG_TOKEN задан"
         print("Telegram error:", msg)
         if count_failure:
             SEND_FAILURES.append(msg)
         return False
-    resp = tg_api("sendMessage", {"chat_id": chat_id, "text": text[:4000],
-                                  "parse_mode": "HTML",
-                                  "disable_web_page_preview": "true"})
-    if resp and resp.get("ok"):
-        print("Telegram: message_id", resp.get("result", {}).get("message_id"))
+    kind, detail, _ = _tg_send(text, chat_id)
+    if kind == "ok":
+        print("Telegram: message_id", detail)
         return True
-    reason = (resp or {}).get("description") or "нет ответа от Telegram"
-    print("Telegram error:", reason)
+    if kind == "permanent":
+        print("Telegram permanent:", detail)   # не валит прогон
+        return False
+    print("Telegram transient:", detail)
     if count_failure:
-        SEND_FAILURES.append(reason)
+        SEND_FAILURES.append(detail)
     return False
 
-def fail_if_send_errors():
-    """Провал шага, если хоть одно сообщение не ушло.
 
-    Иначе протухший токен или 403 от Telegram оставляют прогон зелёным,
-    и поломка отправки выглядит как «новых объектов нет».
+def tg_state():
+    """Общий кэш tg_state.json с полями защиты от лавины."""
+    global _TG_STATE
+    if _TG_STATE is None:
+        st = load_tg_state()
+        st.setdefault("invalid_recipients", [])
+        st.setdefault("send_history", {})
+        st.setdefault("alerts", {})
+        _TG_STATE = st
+    return _TG_STATE
+
+
+def _hour_count(st, chat, now):
+    hist = [t for t in st["send_history"].get(chat, []) if now - float(t) < 3600]
+    st["send_history"][chat] = hist
+    return len(hist)
+
+
+def budget_allows(st, chat):
+    """Не превышен ли потолок отправок для чата (за прогон и за скользящий час)."""
+    now = time.time()
+    if RUN_COUNTS.get(chat, 0) >= MAX_SENDS_PER_RUN_PER_CHAT:
+        return False
+    if _hour_count(st, chat, now) >= MAX_SENDS_PER_HOUR_PER_CHAT:
+        return False
+    return True
+
+
+def record_send(st, chat):
+    RUN_COUNTS[chat] = RUN_COUNTS.get(chat, 0) + 1
+    st["send_history"].setdefault(chat, []).append(time.time())
+    LAST_SEND[chat] = time.time()
+
+
+def alert_once(st, key, text):
+    """Одно уведомление владельцу на ключ, не чаще ALERT_COOLDOWN_S."""
+    now = time.time()
+    if now - float(st["alerts"].get(key, 0)) < ALERT_COOLDOWN_S:
+        return False
+    st["alerts"][key] = now
+    send_telegram(text, chat_id=(TG_CHAT_ID or None), count_failure=False)
+    return True
+
+
+def deliver_card(text, recipients, st):
+    """Разослать карточку по получателям с потолками и классификацией ошибок.
+
+    Доставленной считается, если ушла хотя бы одному валидному получателю
+    (в приоритете — владельцу). Провал вспомогательного чата НЕ делает карточку
+    недоставленной. Возвращает dict: delivered, transient, capped.
+    """
+    delivered = False
+    transient = False
+    capped = False
+    invalid = set(st["invalid_recipients"])
+    for chat in recipients:
+        if chat in invalid:
+            continue
+        if not budget_allows(st, chat):
+            capped = True
+            print(f"Telegram cap: {chat} — потолок отправок за окно")
+            alert_once(st, f"cap:{chat}",
+                       "Мониторинг новостроек: сработал потолок отправок в чат "
+                       f"{chat}. Отправки приостановлены до восстановления окна.")
+            continue
+        last = LAST_SEND.get(chat)
+        if last and SEND_SPACING_S > 0:
+            gap = time.time() - last
+            if gap < SEND_SPACING_S:
+                time.sleep(SEND_SPACING_S - gap)
+        kind, detail, _ = _tg_send(text, chat)
+        if kind == "ok":
+            delivered = True
+            record_send(st, chat)
+            print("Telegram: message_id", detail)
+        elif kind == "permanent":
+            if chat not in invalid:
+                invalid.add(chat)
+                alert_once(st, f"bad_chat:{chat}",
+                           "Мониторинг новостроек: постоянный сбой отправки в чат "
+                           f"{chat}: {detail}. Чат помечен невалидным и пропущен; "
+                           "проверьте TG_CHAT_IDS.")
+            print(f"Telegram permanent: {chat} — {detail}")
+        else:
+            transient = True
+            print(f"Telegram transient: {chat} — {detail}")
+    st["invalid_recipients"] = sorted(invalid)
+    return {"delivered": delivered, "transient": transient, "capped": capped}
+
+
+def deliver_and_classify(records, recipients, st):
+    """Отправить карточки и вернуть (undelivered, skipped) — наборы group_key.
+
+    undelivered — временный/потолочный сбой без доставки: повторить в след. прогоне.
+    skipped     — все получатели постоянно невалидны и доставки нет: чтобы не
+                  крутить бесконечный ретрай, объект считается разобранным (в seen).
+    """
+    undelivered = set()
+    skipped = set()
+    for g in records[:MAX_CARDS_PER_RUN]:
+        res = deliver_card(card_text(g), recipients, st)
+        key = group_key(g[0])
+        if res["delivered"]:
+            continue
+        if res["transient"] or res["capped"]:
+            undelivered.add(key)
+        else:
+            skipped.add(key)   # только постоянные отказы: ретраить нечего
+    return undelivered, skipped
+
+
+def fail_if_send_errors():
+    """Провал шага только при ВРЕМЕННЫХ сбоях отправки.
+
+    Постоянный отказ чата (chat not found / бот заблокирован) и потолок отправок
+    прогон НЕ валят — иначе один битый чат делал бы 99/99 запусков красными.
     """
     if SEND_FAILURES:
         print(f"ОШИБКА: сообщений не отправлено — {len(SEND_FAILURES)}; "
@@ -211,10 +391,10 @@ def load_tg_state():
     except Exception:
         return {}
 
-def save_tg_state(st):
+def save_tg_state(st=None):
     try:
         with open(TG_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(st, f)
+            json.dump(st if st is not None else tg_state(), f)
     except Exception as e:
         print("tg_state не сохранён:", e)
 
@@ -249,7 +429,7 @@ def handle_updates():
     «бот приватный», а владельцу одно уведомление о новом незнакомце."""
     if not TG_TOKEN:
         return
-    st = load_tg_state()
+    st = tg_state()
     resp = tg_api("getUpdates", {"offset": st.get("offset", 0), "timeout": 0,
                                  "allowed_updates": '["message"]'})
     if not resp:
@@ -279,7 +459,7 @@ def handle_updates():
         if cmd == "/start":
             send_telegram(greeting_text(), chat_id=chat_id, count_failure=False)
     st["strangers"] = sorted(strangers)
-    save_tg_state(st)
+    save_tg_state()
 
 def scan(max_pages=None):
     first, total = fetch_page(0)
@@ -317,6 +497,8 @@ def save_seen_groups(keys):
         json.dump(sorted(k for k in keys), f, ensure_ascii=False)
 
 def main():
+    RUN_COUNTS.clear()
+    LAST_SEND.clear()
     if "--test-send" in sys.argv:
         perm = [o for o in scan() if o.get("rpdRegionCd") == REGION_CODE]
         o = max(perm, key=lambda x: x["objId"])
@@ -364,7 +546,8 @@ def main():
 
     # Корпуса одной новостройки — одна запись: группируем по застройщику, названию и адресу.
     groups = {}
-    undelivered = set()   # группы, чью карточку не удалось отправить
+    undelivered = set()   # группы: временный/потолочный сбой — повторить в след. прогоне
+    skipped = set()       # группы: все получатели постоянно невалидны — не ретраить
     for i in new_ids:
         o = by_id[i]
         groups.setdefault(group_key(o), []).append(o)
@@ -394,28 +577,29 @@ def main():
             print(f"[{now}] Новых новостроек: {len(records)} (объектов {len(new_ids)})")
             for g in records:
                 print(f"  {group_line(g)}")
-            for g in records[:10]:
-                before = len(SEND_FAILURES)
-                for chat in RECIPIENTS:
-                    send_telegram(card_text(g), chat_id=chat)
-                # Не доставленную карточку не помечаем отправленной:
-                # иначе следующая попытка уже не увидит объект.
-                if len(SEND_FAILURES) > before:
-                    undelivered.add(group_key(g[0]))
+            # Разослать карточки: доставка считается выполненной, если ушла хотя бы
+            # одному валидному получателю. Провал вспомогательного чата не возвращает
+            # объект в очередь; постоянные отказы помечают чат невалидным; потолки
+            # ограничивают число отправок. См. deliver_card / deliver_and_classify.
+            undelivered, skipped = deliver_and_classify(records, RECIPIENTS, tg_state())
+            if skipped:
+                print(f"[{now}] Пропущено (все получатели невалидны): {len(skipped)}")
         else:
             tail = "" if quick else f" Всего в Пермском крае: {len(perm)}"
             print(f"[{now}] Новых объектов нет.{tail}")
         if quiet:
             print(f"[{now}] Новых корпусов в известных новостройках: {quiet} — не показываю")
 
-    # Состояние сохраняем только по доставленным новостройкам,
-    # чтобы провал отправки повторился в следующем прогоне, а не потерялся.
+    # В seen попадают все текущие объекты, кроме тех, что реально нужно повторить
+    # (временный/потолочный сбой). Постоянно невалидные чаты НЕ держат объект в
+    # очереди — иначе битый chat_id зацикливал бы бесконечную отправку.
     retry_ids = {o["objId"] for k, g in groups.items() if k in undelivered for o in g}
     seen |= (current_ids - retry_ids)
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted(seen), f, ensure_ascii=False)
     known |= {group_key(o) for o in perm if o["objId"] not in retry_ids}
     save_seen_groups(known)
+    save_tg_state()
     fail_if_send_errors()
 
 if __name__ == "__main__":

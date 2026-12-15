@@ -1,9 +1,6 @@
 name: check
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"   # быстрая проверка: только самые свежие записи
-    - cron: "12 3 * * *"    # раз в сутки: полный проход по API
   workflow_dispatch:
     inputs:
       test:
