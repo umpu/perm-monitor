@@ -10,7 +10,9 @@
   seen_ids.json     — объединение множеств
   seen_groups.json  — объединение множеств ключей
   found_objects.txt — объединение строк журнала
-  tg_state.json     — максимальный offset, объединение незнакомцев
+  tg_state.json     — offset=max, strangers=union, а также guard-поля:
+                      invalid_recipients=union, invalid_since=max по чату,
+                      send_history=union по чату, alerts=max по ключу
 """
 import json
 import subprocess
@@ -89,19 +91,72 @@ def merge_found():
     return True
 
 
+def _max_val(a, b):
+    """max из двух значений с защитой от None; возвращает исходный тип."""
+    a = 0 if a is None else a
+    b = 0 if b is None else b
+    try:
+        return a if a >= b else b
+    except TypeError:
+        return a or b
+
+
+def merge_tg_state_data(ours, theirs):
+    """Объединить два tg_state (dict) по смыслу, сохранив guard-поля.
+
+    Терять invalid_recipients/invalid_since/send_history/alerts нельзя: иначе
+    обнуляются самолечение невалидных чатов, потолки отправок и алерты.
+    """
+    ours = ours or {}
+    theirs = theirs or {}
+
+    invalid = sorted(set(ours.get("invalid_recipients") or []) |
+                     set(theirs.get("invalid_recipients") or []))
+
+    # invalid_since — max(timestamp) по каждому чату, только для невалидных.
+    since = {}
+    o_since = ours.get("invalid_since") or {}
+    t_since = theirs.get("invalid_since") or {}
+    for chat in set(o_since) | set(t_since):
+        if o_since.get(chat) is None and t_since.get(chat) is None:
+            continue
+        since[chat] = _max_val(o_since.get(chat), t_since.get(chat))
+    since = {k: v for k, v in since.items() if k in invalid}
+
+    # send_history — объединение списков меток времени по каждому чату.
+    hist = {}
+    o_hist = ours.get("send_history") or {}
+    t_hist = theirs.get("send_history") or {}
+    for chat in set(o_hist) | set(t_hist):
+        vals = set(o_hist.get(chat) or []) | set(t_hist.get(chat) or [])
+        hist[chat] = sorted(vals)
+
+    # alerts — max(timestamp) по каждому ключу.
+    alerts = {}
+    o_al = ours.get("alerts") or {}
+    t_al = theirs.get("alerts") or {}
+    for key in set(o_al) | set(t_al):
+        alerts[key] = _max_val(o_al.get(key), t_al.get(key))
+
+    return {
+        "offset": max(ours.get("offset") or 0, theirs.get("offset") or 0),
+        "strangers": sorted(set(ours.get("strangers") or []) |
+                            set(theirs.get("strangers") or [])),
+        "invalid_recipients": invalid,
+        "invalid_since": since,
+        "send_history": hist,
+        "alerts": alerts,
+    }
+
+
 def merge_tg_state():
     try:
         ours = load_json(open(TG_STATE, encoding="utf-8").read(), {})
     except FileNotFoundError:
         return False
     theirs = load_json(remote_text(TG_STATE), {})
-    merged = {
-        "offset": max(ours.get("offset", 0), theirs.get("offset", 0)),
-        "strangers": sorted(set(ours.get("strangers") or []) |
-                            set(theirs.get("strangers") or [])),
-    }
-    if merged["offset"] == ours.get("offset", 0) and \
-            merged["strangers"] == sorted(ours.get("strangers") or []):
+    merged = merge_tg_state_data(ours, theirs)
+    if merged == ours:
         return False
     write_json(TG_STATE, merged)
     return True
