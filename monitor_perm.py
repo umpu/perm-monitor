@@ -322,12 +322,11 @@ def deliver_card(text, recipients, st):
     since = st["invalid_since"]
     now = time.time()
     for chat in recipients:
+        retry = False
         if chat in invalid:
             # Самолечение: невалидный чат перепроверяем раз в INVALID_RETRY_S.
             if now - float(since.get(chat, 0)) > INVALID_RETRY_S:
-                invalid.discard(chat)
-                since.pop(chat, None)
-                print(f"Telegram retry invalid: {chat}")
+                retry = True
             else:
                 continue
         if not budget_allows(st, chat):
@@ -336,7 +335,12 @@ def deliver_card(text, recipients, st):
             alert_once(st, f"cap:{chat}",
                        "Мониторинг новостроек: сработал потолок отправок в чат "
                        f"{chat}. Отправки приостановлены до восстановления окна.")
-            continue
+            continue  # чат остаётся в invalid: под потолком НЕ разжалован
+        if retry:
+            # Снимаем метку только когда реально дошли до попытки отправки.
+            invalid.discard(chat)
+            since.pop(chat, None)
+            print(f"Telegram retry invalid: {chat}")
         last = LAST_SEND.get(chat)
         if last and SEND_SPACING_S > 0:
             gap = time.time() - last

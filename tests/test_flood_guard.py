@@ -200,6 +200,25 @@ class FloodGuardTest(unittest.TestCase):
         self.assertIn("346753965", st["invalid_recipients"])
         self.assertGreater(st["invalid_since"]["346753965"], old, "since обновлён на now")
 
+    # (i) TTL истёк, но потолок сработал → НЕ разжаловывать, чат остаётся invalid
+    def test_invalid_retry_skipped_when_capped_keeps_invalid(self):
+        obj = make_obj(13)
+        recs = [obj]
+        m.MAX_SENDS_PER_RUN_PER_CHAT = 0          # budget_allows всегда False
+        self._install_sender({"owner": ("ok", 1, None),
+                              "346753965": ("ok", 1, None)})
+        st = m.tg_state()
+        old = time.time() - m.INVALID_RETRY_S - 60
+        st["invalid_recipients"] = ["346753965"]
+        st["invalid_since"] = {"346753965": old}
+        res = m.deliver_card(m.card_text(recs), ["346753965"], st)
+
+        self.assertTrue(res["capped"], "потолок должен сработать")
+        self.assertEqual(self._card_calls("346753965"), [], "под потолком отправки нет")
+        self.assertIn("346753965", st["invalid_recipients"], "чат остаётся в invalid")
+        self.assertIn("346753965", st["invalid_since"], "invalid_since сохранён")
+        self.assertEqual(st["invalid_since"]["346753965"], old, "since не сброшен")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
