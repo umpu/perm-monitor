@@ -69,11 +69,7 @@ GitHub-нативно можно только снизить вероятнос�
 
 ## Следующий шаг
 
-- [ ] Выбрать вариант: Cloudflare Worker (основной) или cron-job.org.
-- [ ] Подготовить `worker.js` + `wrangler.toml` + инструкцию по PAT и деплою
-      (или пошаговую настройку cron-job.org).
-- [ ] Создать fine-grained PAT и вставить его самостоятельно (агент доступа
-      к токену не получает).
-- [ ] Проверить: прогон с `event=workflow_dispatch` появляется каждые ~5 минут
-      без участия мака.
-- [ ] По желанию: убрать/оставить LaunchAgent `com.umpu.perm-monitor-watch`.
+- [x] Выбран Cloudflare Worker (основной вариант).
+- [x] Подготовлены `worker/src/index.js`, `wrangler.toml` и `worker/README.md`.
+- [x] Штатный `schedule` GitHub Actions убран; запуск идёт через `workflow_dispatch`.
+- [x] LaunchAgent `com.umpu.perm-monitor-watch` оставлен как резервный запуск.

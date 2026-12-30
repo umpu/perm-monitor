@@ -2,6 +2,7 @@
 """Тест merge_tg_state_data: guard-поля не теряются при слиянии tg_state."""
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +76,48 @@ class MergeTgStateTest(unittest.TestCase):
             {"invalid_recipients": ["1"], "invalid_since": {"1": 10, "2": 20}},
             {})
         self.assertEqual(m["invalid_since"], {"1": 10})
+
+
+class MergeFoundTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self._remote = ms.remote_text
+
+    def tearDown(self):
+        ms.remote_text = self._remote
+        os.chdir(self.old_cwd)
+        self.tmp.cleanup()
+
+    def _write_local(self, lines):
+        with open(ms.FOUND, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+
+    def _write_remote(self, text):
+        ms.remote_text = lambda path: text if path == ms.FOUND else None
+
+    def test_remote_superset_rewrites_local(self):
+        # MON-2: локальная версия — строгое подмножество origin/main.
+        self._write_local(["base"])
+        self._write_remote("base\nremote_new\n")
+        self.assertTrue(ms.merge_found(), "файл должен быть переписан")
+        with open(ms.FOUND, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines, ["base", "remote_new"])
+
+    def test_race_two_state_commits_keeps_both(self):
+        self._write_local(["base", "ours_new"])
+        self._write_remote("base\ntheirs_new\n")
+        self.assertTrue(ms.merge_found())
+        with open(ms.FOUND, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(set(lines), {"base", "ours_new", "theirs_new"})
+
+    def test_identical_returns_false(self):
+        self._write_local(["base", "same"])
+        self._write_remote("base\nsame\n")
+        self.assertFalse(ms.merge_found())
 
 
 if __name__ == "__main__":

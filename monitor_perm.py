@@ -14,7 +14,7 @@
 «бот приватный», владельцу — одно уведомление о новом незнакомце.
 Только стандартная библиотека — внешние пакеты не нужны.
 """
-import html, http.cookiejar, json, os, re, sys, time
+import html, http.cookiejar, json, os, re, sys, tempfile, time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -86,6 +86,7 @@ def http_get(url, params=None, timeout=30):
 
 def fetch_page(offset):
     params = {"offset": offset, "limit": PAGE_SIZE, "objStatus": 0,
+              "place": REGION_CODE,
               "sortField": "objPublDt", "sortType": "desc"}
     for attempt in range(3):
         try:
@@ -148,7 +149,8 @@ def group_info(objs):
     name = clean_name(o.get("objCommercNm")) or "объект без названия"
     addr = o.get("objAddr") or "?"
     dates = sorted(d for d in {x.get("objReady100PercDt") or "" for x in objs} if d)
-    when = quarter(dates[0]) if len(dates) < 2 else f"{quarter(dates[0])} — {quarter(dates[-1])}"
+    when = "?" if not dates else (
+        quarter(dates[0]) if len(dates) < 2 else f"{quarter(dates[0])} — {quarter(dates[-1])}")
     ids = ", ".join(str(x["objId"]) for x in sorted(objs, key=lambda x: x["objId"]))
     n = len(objs)
     newest = max(x["objId"] for x in objs)
@@ -210,19 +212,19 @@ def classify_telegram(resp, exc=None):
         return ("permanent", desc, None)             # чат невалиден / бот заблокирован
     if code == 403:
         return ("permanent", desc, None)
-    if code == 400:
-        return ("permanent", desc, None)             # bad request: повтор не поможет
+    # 400 бывает и из-за формата карточки (parse entities, слишком длинный текст):
+    # такой ответ не делает чат невалидным. Постоянные отказы ловятся выше.
     return ("transient", desc, None)                 # прочее считаем временным
 
 
 def _tg_send(text, chat_id, timeout=15):
     """Одна отправка sendMessage. Возвращает (kind, detail, retry_after).
 
-    Без токена (локальный прогон) считаем доставленным, чтобы не крутить ретраи.
+    Без токена (локальный прогон) отправка не выполняется.
     При 429 — один ограниченный повтор после retry_after.
     """
     if not TG_TOKEN:
-        return ("ok", None, None)
+        return ("skipped", None, None)
     payload = {"chat_id": chat_id, "text": str(text)[:4000],
                "parse_mode": "HTML", "disable_web_page_preview": "true"}
     kind, detail, retry_after = classify_telegram(tg_api("sendMessage", payload, timeout=timeout))
@@ -245,7 +247,7 @@ def send_telegram(text, chat_id=None, count_failure=True):
     if not TG_TOKEN:
         return False  # токена нет — локальный запуск без уведомлений
     if not chat_id:
-        msg = "TG_CHAT_ID не задан, а TG_TOKEN задан"
+        msg = "TG_CHAT_ID/TG_CHAT_IDS не заданы, а TG_TOKEN задан"
         print("Telegram error:", msg)
         if count_failure:
             SEND_FAILURES.append(msg)
@@ -313,11 +315,21 @@ def deliver_card(text, recipients, st):
 
     Доставленной считается, если ушла хотя бы одному валидному получателю
     (в приоритете — владельцу). Провал вспомогательного чата НЕ делает карточку
-    недоставленной. Возвращает dict: delivered, transient, capped.
+    недоставленной. Возвращает dict: delivered, transient, capped, disabled.
     """
+    if not TG_TOKEN:
+        # Локальный прогон без токена: ничего не отправляем и не пишем
+        # фиктивную историю отправок в tg_state.json.
+        return {"delivered": False, "transient": False, "capped": False, "disabled": True}
+    if not recipients:
+        msg = "TG_TOKEN задан, но получатели (TG_CHAT_ID/TG_CHAT_IDS) не заданы"
+        print("Telegram error:", msg)
+        SEND_FAILURES.append(msg)
+        return {"delivered": False, "transient": True, "capped": False, "disabled": False}
     delivered = False
     transient = False
     capped = False
+    disabled = False
     invalid = set(st["invalid_recipients"])
     since = st["invalid_since"]
     now = time.time()
@@ -353,6 +365,8 @@ def deliver_card(text, recipients, st):
             since.pop(chat, None)
             record_send(st, chat)
             print("Telegram: message_id", detail)
+        elif kind == "skipped":
+            disabled = True
         elif kind == "permanent":
             if chat not in invalid:
                 invalid.add(chat)
@@ -367,7 +381,8 @@ def deliver_card(text, recipients, st):
             print(f"Telegram transient: {chat} — {detail}")
     st["invalid_recipients"] = sorted(invalid)
     st["invalid_since"] = {k: v for k, v in since.items() if k in invalid}
-    return {"delivered": delivered, "transient": transient, "capped": capped}
+    return {"delivered": delivered, "transient": transient, "capped": capped,
+            "disabled": disabled}
 
 
 def deliver_and_classify(records, recipients, st):
@@ -379,10 +394,23 @@ def deliver_and_classify(records, recipients, st):
     """
     undelivered = set()
     skipped = set()
-    for g in records[:MAX_CARDS_PER_RUN]:
-        res = deliver_card(card_text(g), recipients, st)
+    if not records:
+        return undelivered, skipped
+    if TG_TOKEN and not recipients:
+        msg = "TG_TOKEN задан, но получатели (TG_CHAT_ID/TG_CHAT_IDS) не заданы"
+        print("Telegram error:", msg)
+        SEND_FAILURES.append(msg)
+        return {group_key(g[0]) for g in records}, skipped
+    for i, g in enumerate(records):
         key = group_key(g[0])
-        if res["delivered"]:
+        if i >= MAX_CARDS_PER_RUN:
+            # Не отправленные из-за лимита карточки нельзя помечать обработанными:
+            # уведомление потерялось бы навсегда.
+            undelivered.add(key)
+            print(f"Telegram cap: карточка отложена (лимит {MAX_CARDS_PER_RUN} за прогон)")
+            continue
+        res = deliver_card(card_text(g), recipients, st)
+        if res["delivered"] or res.get("disabled"):
             continue
         if res["transient"] or res["capped"]:
             undelivered.add(key)
@@ -494,31 +522,56 @@ def scan(max_pages=None):
     return all_objects
 
 def load_seen():
+    """None — файла ещё нет (первый запуск); исключение — файл не читается."""
     if not os.path.exists(SEEN_FILE):
-        return set()
+        return None
     try:
-        return set(json.load(open(SEEN_FILE, encoding="utf-8")))
-    except Exception:
-        return set()
+        with open(SEEN_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            raise ValueError("ожидается JSON-список")
+        return set(data)
+    except Exception as e:
+        raise RuntimeError(f"Не удалось прочитать {SEEN_FILE}: {e}") from e
 
 def load_seen_groups():
-    """None — файла ещё нет (первый прогон): всё считается известным, ничего не шлём."""
+    """None — файла ещё нет (первый прогон); исключение — файл не читается."""
     if not os.path.exists(GROUPS_FILE):
         return None
     try:
-        return {tuple(k) for k in json.load(open(GROUPS_FILE, encoding="utf-8"))}
+        with open(GROUPS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list) or not all(isinstance(k, (list, tuple)) for k in data):
+            raise ValueError("ожидается JSON-список ключей групп")
+        return {tuple(k) for k in data}
+    except Exception as e:
+        raise RuntimeError(f"Не удалось прочитать {GROUPS_FILE}: {e}") from e
+
+def atomic_write_text(path, text):
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
     except Exception:
-        return None
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def save_seen_groups(keys):
-    with open(GROUPS_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(k for k in keys), f, ensure_ascii=False)
+    atomic_write_text(GROUPS_FILE, json.dumps(sorted(k for k in keys), ensure_ascii=False))
 
 def main():
     RUN_COUNTS.clear()
     LAST_SEND.clear()
     if "--test-send" in sys.argv:
         perm = [o for o in scan() if o.get("rpdRegionCd") == REGION_CODE]
+        if not perm:
+            print("В каталоге нет объектов региона.")
+            sys.exit(1)
         o = max(perm, key=lambda x: x["objId"])
         print(f"тест: последняя новостройка ID {o['objId']}: {o.get('objAddr')}")
         send_telegram("Тест из CI — так будет выглядеть карточка:\n\n" + card_text([o]))
@@ -542,11 +595,35 @@ def main():
         sys.exit(1)
     if not all_objects:
         print("API вернул пустой список.")
+        SEND_FAILURES.append("API вернул пустой список")
         fail_if_send_errors()
         return
 
-    seen = load_seen()
+    try:
+        seen = load_seen()
+    except RuntimeError as e:
+        print(f"ОШИБКА: {e}; состояние не изменено")
+        sys.exit(1)
     perm = [o for o in all_objects if o.get("rpdRegionCd") == REGION_CODE]
+    if not perm:
+        if quick:
+            print("В свежих записях нет объектов региона.")
+            return
+        print("API не вернул объектов региона.")
+        SEND_FAILURES.append("API не вернул объектов региона")
+        fail_if_send_errors()
+        return
+    seen_missing = seen is None
+    if seen_missing:
+        if os.path.exists(FOUND_FILE) or os.path.exists(GROUPS_FILE):
+            print(f"ОШИБКА: {SEEN_FILE} отсутствует, но файлы состояния уже есть; "
+                  "состояние не изменено")
+            sys.exit(1)
+        seen = set()
+    elif not seen and os.path.exists(FOUND_FILE):
+        print(f"ОШИБКА: {SEEN_FILE} пуст, но журнал {FOUND_FILE} есть; "
+              "состояние не изменено")
+        sys.exit(1)
     new_ids = {o["objId"] for o in perm} - seen
 
     # Новое появилось в свежих записях — тогда берём полный список,
@@ -560,7 +637,7 @@ def main():
     by_id = {o["objId"]: o for o in perm}
     current_ids = set(by_id)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    baseline = (len(seen) == 0)
+    baseline = seen_missing or (not seen and not os.path.exists(FOUND_FILE))
 
     # Корпуса одной новостройки — одна запись: группируем по застройщику, названию и адресу.
     groups = {}
@@ -571,27 +648,40 @@ def main():
         groups.setdefault(group_key(o), []).append(o)
 
     # Новый корпус в уже известной новостройке — не новость: молча добавляем в seen.
-    known = load_seen_groups()
+    try:
+        known = load_seen_groups()
+    except RuntimeError as e:
+        print(f"ОШИБКА: {e}; состояние не изменено")
+        sys.exit(1)
     first_groups = known is None
     if first_groups:
-        known = set()
+        if seen_missing:
+            known = set()
+        else:
+            # seen_ids есть, а список известных ЖК пропал/не читается: не превращаем
+            # весь текущий каталог в лавину «новых» — останавливаем прогон.
+            print(f"ОШИБКА: {GROUPS_FILE} отсутствует при непустом {SEEN_FILE}; "
+                  "состояние не изменено")
+            sys.exit(1)
+    elif not known and seen:
+        print(f"ОШИБКА: {GROUPS_FILE} пуст при непустом {SEEN_FILE}; "
+              "состояние не изменено")
+        sys.exit(1)
     records = sorted((g for k, g in groups.items() if k not in known),
                      key=lambda g: max((o.get("objPublDt") or "") for o in g),
                      reverse=True)
     quiet = len(groups) - len(records)
 
     if baseline:
-        with open(FOUND_FILE, "w", encoding="utf-8") as f:
-            f.write(f"# Базовая линия от {now}: объектов {len(current_ids)}, новостроек {len(records)}\n")
-            f.write("# Формат: дата обнаружения | метка | новостройка | адрес | застройщик | ввод | корпусов | ID\n")
-            for g in records:
-                f.write(f"{now} | базовая линия | {group_line(g)}\n")
+        lines = [
+            f"# Базовая линия от {now}: объектов {len(current_ids)}, новостроек {len(records)}",
+            "# Формат: дата обнаружения | метка | новостройка | адрес | застройщик | ввод | корпусов | ID",
+        ]
+        lines += [f"{now} | базовая линия | {group_line(g)}" for g in records]
+        atomic_write_text(FOUND_FILE, "\n".join(lines) + "\n")
         print(f"Базовая линия записана: {len(records)} новостроек ({len(current_ids)} объектов) → {FOUND_FILE}")
     else:
         if records:
-            with open(FOUND_FILE, "a", encoding="utf-8") as f:
-                for g in records:
-                    f.write(f"{now} | НОВЫЙ | {group_line(g)}\n")
             print(f"[{now}] Новых новостроек: {len(records)} (объектов {len(new_ids)})")
             for g in records:
                 print(f"  {group_line(g)}")
@@ -602,6 +692,29 @@ def main():
             undelivered, skipped = deliver_and_classify(records, RECIPIENTS, tg_state())
             if skipped:
                 print(f"[{now}] Пропущено (все получатели невалидны): {len(skipped)}")
+            # Журнал дописываем один раз — по группам, которые не ушли в ретрай.
+            # Это защищает от дублей при повторной доставке и потолочных сбоях.
+            journal_groups = [g for g in records if group_key(g[0]) not in undelivered]
+            if journal_groups:
+                existing_lines = []
+                if os.path.exists(FOUND_FILE):
+                    with open(FOUND_FILE, encoding="utf-8") as f:
+                        existing_lines = f.read().splitlines()
+                new_lines = []
+                for g in journal_groups:
+                    suffix = f"| {group_line(g)}"
+                    if not any(line.endswith(suffix) for line in existing_lines):
+                        line = f"{now} | НОВЫЙ | {group_line(g)}"
+                        new_lines.append(line)
+                if new_lines:
+                    prefix = ""
+                    if os.path.exists(FOUND_FILE) and os.path.getsize(FOUND_FILE) > 0:
+                        with open(FOUND_FILE, "rb") as f:
+                            f.seek(-1, os.SEEK_END)
+                            if f.read(1) != b"\n":
+                                prefix = "\n"
+                    with open(FOUND_FILE, "a", encoding="utf-8") as f:
+                        f.write(prefix + "\n".join(new_lines) + "\n")
         else:
             tail = "" if quick else f" Всего в Пермском крае: {len(perm)}"
             print(f"[{now}] Новых объектов нет.{tail}")
@@ -613,8 +726,7 @@ def main():
     # очереди — иначе битый chat_id зацикливал бы бесконечную отправку.
     retry_ids = {o["objId"] for k, g in groups.items() if k in undelivered for o in g}
     seen |= (current_ids - retry_ids)
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, ensure_ascii=False)
+    atomic_write_text(SEEN_FILE, json.dumps(sorted(seen), ensure_ascii=False))
     known |= {group_key(o) for o in perm if o["objId"] not in retry_ids}
     save_seen_groups(known)
     save_tg_state()
