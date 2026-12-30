@@ -15,8 +15,10 @@
                       send_history=union по чату, alerts=max по ключу
 """
 import json
+import os
 import subprocess
 import sys
+import tempfile
 
 SEEN_IDS = "seen_ids.json"
 SEEN_GROUPS = "seen_groups.json"
@@ -34,25 +36,37 @@ def remote_text(path):
 def load_json(text, default):
     if not text:
         return default
-    try:
-        return json.loads(text)
-    except Exception:
-        return default
+    return json.loads(text)
 
 
 def write_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    atomic_write(path, json.dumps(data, ensure_ascii=False))
+
+
+def atomic_write(path, text):
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def merge_seen_ids():
     try:
-        ours = load_json(open(SEEN_IDS, encoding="utf-8").read(), [])
+        with open(SEEN_IDS, encoding="utf-8") as f:
+            ours = load_json(f.read(), [])
     except FileNotFoundError:
         return False
     theirs = load_json(remote_text(SEEN_IDS), [])
     merged = sorted(set(ours) | set(theirs))
-    if merged == sorted(set(ours)) and len(merged) == len(ours):
+    if merged == ours:
         return False
     write_json(SEEN_IDS, merged)
     return True
@@ -60,12 +74,14 @@ def merge_seen_ids():
 
 def merge_seen_groups():
     try:
-        ours = load_json(open(SEEN_GROUPS, encoding="utf-8").read(), [])
+        with open(SEEN_GROUPS, encoding="utf-8") as f:
+            ours = load_json(f.read(), [])
     except FileNotFoundError:
         return False
     theirs = load_json(remote_text(SEEN_GROUPS), [])
-    merged = {tuple(k) for k in ours} | {tuple(k) for k in theirs}
-    if len(merged) == len({tuple(k) for k in ours}):
+    ours_keys = {tuple(k) for k in ours}
+    merged = ours_keys | {tuple(k) for k in theirs}
+    if merged == ours_keys:
         return False
     write_json(SEEN_GROUPS, sorted(list(k) for k in merged))
     return True
@@ -73,7 +89,8 @@ def merge_seen_groups():
 
 def merge_found():
     try:
-        ours_lines = open(FOUND, encoding="utf-8").read().splitlines()
+        with open(FOUND, encoding="utf-8") as f:
+            ours_lines = f.read().splitlines()
     except FileNotFoundError:
         return False
     theirs_lines = (remote_text(FOUND) or "").splitlines()
@@ -84,10 +101,12 @@ def merge_found():
         if line not in seen:
             seen.add(line)
             merged.append(line)
-    if merged == theirs_lines:
+    # Сравниваем именно с локальной версией: если origin/main — надмножество
+    # (например, в нём есть строки, которых нет у нас), файл всё равно нужно
+    # переписать, иначе последующий git add вернёт старую локальную версию.
+    if merged == ours_lines:
         return False
-    with open(FOUND, "w", encoding="utf-8") as f:
-        f.write("\n".join(merged) + "\n")
+    atomic_write(FOUND, "\n".join(merged) + "\n")
     return True
 
 
@@ -151,7 +170,8 @@ def merge_tg_state_data(ours, theirs):
 
 def merge_tg_state():
     try:
-        ours = load_json(open(TG_STATE, encoding="utf-8").read(), {})
+        with open(TG_STATE, encoding="utf-8") as f:
+            ours = load_json(f.read(), {})
     except FileNotFoundError:
         return False
     theirs = load_json(remote_text(TG_STATE), {})
@@ -164,13 +184,20 @@ def merge_tg_state():
 
 def main():
     changed = False
+    errors = []
     for fn in (merge_seen_ids, merge_seen_groups, merge_found, merge_tg_state):
         try:
             changed = fn() or changed
         except Exception as e:
+            errors.append(fn.__name__)
             print(f"merge {fn.__name__}: {e}", file=sys.stderr)
+    if errors:
+        print(f"ОШИБКА: не удалось объединить состояние: {', '.join(errors)}",
+              file=sys.stderr)
+        return 1
     print("состояние объединено" if changed else "объединять нечего")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

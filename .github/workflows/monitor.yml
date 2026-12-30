@@ -39,19 +39,14 @@ jobs:
 
       - name: Проверка
         run: |
-          # Ручной запуск (кнопка или страховка watch.sh) — по input pass;
-          # по умолчанию быстрый проход. Полный — суточным расписанием или pass=full.
+          # Ручной запуск (кнопка, Worker или watch.sh) — по input pass;
+          # по умолчанию быстрый проход. Полный — при pass=full.
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             if [ "${{ inputs.pass }}" = "full" ]; then
               python3 monitor_perm.py
             else
               python3 monitor_perm.py --quick
             fi
-          else
-            case "${{ github.event.schedule }}" in
-              "12 3 * * *") python3 monitor_perm.py ;;
-              *)            python3 monitor_perm.py --quick ;;
-            esac
           fi
 
       - name: Тестовая карточка
@@ -72,21 +67,29 @@ jobs:
             echo "Изменений нет"
             exit 0
           fi
-          git commit -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')" || true
           # Прогоны идут очередью и могут опираться на устаревший main.
           # Свежий main подтягиваем, состояние объединяем по смыслу:
           # rebase здесь даёт конфликт в JSON, а «взять чужое» теряет объекты
-          # и они приходят в Telegram повторно.
+          # и они приходят в Telegram повторно. Сохраняем наши state-файлы,
+          # переходим на origin/main и возвращаем их перед merge_state.py.
           for i in 1 2 3 4 5; do
             git fetch -q origin main || { sleep 5; continue; }
-            git reset --soft origin/main || true
-            python3 .github/merge_state.py || true
+            state_tmp=$(mktemp -d)
+            for f in seen_ids.json seen_groups.json found_objects.txt tg_state.json; do
+              [ -f "$f" ] && cp "$f" "$state_tmp/$f"
+            done
+            git reset --hard "origin/main" || { rm -rf "$state_tmp"; sleep 5; continue; }
+            for f in seen_ids.json seen_groups.json found_objects.txt tg_state.json; do
+              [ -f "$state_tmp/$f" ] && cp "$state_tmp/$f" "$f"
+            done
+            rm -rf "$state_tmp"
+            python3 .github/merge_state.py
             git add seen_ids.json seen_groups.json found_objects.txt tg_state.json
             if git diff --cached --quiet; then
               echo "После объединения изменений нет"
               exit 0
             fi
-            git commit -q -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')" || true
+            git commit -q -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')"
             if git push -q origin HEAD:main; then
               exit 0
             fi

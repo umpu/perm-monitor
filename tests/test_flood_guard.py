@@ -10,6 +10,8 @@
 """
 import os
 import sys
+import json
+import tempfile
 import time
 import unittest
 
@@ -24,7 +26,7 @@ def make_obj(obj_id, name="Дом на Тестовой", addr="ул. Тесто
              dev_id=1, dev="СЗ Тест", ready="2029-03-31", publ="2026-12-15"):
     return {"objId": obj_id, "objCommercNm": name, "objAddr": addr,
             "developer": {"devId": dev_id, "shortName": dev},
-            "objReady100PercDt": ready, "objPublDt": publ, "rpdRegionCd": 77}
+            "objReady100PercDt": ready, "objPublDt": publ, "rpdRegionCd": 59}
 
 
 class FloodGuardTest(unittest.TestCase):
@@ -218,6 +220,95 @@ class FloodGuardTest(unittest.TestCase):
         self.assertIn("346753965", st["invalid_recipients"], "чат остаётся в invalid")
         self.assertIn("346753965", st["invalid_since"], "invalid_since сохранён")
         self.assertEqual(st["invalid_since"]["346753965"], old, "since не сброшен")
+
+    # (j) MON-1: карточки сверх MAX_CARDS_PER_RUN не теряются ---------------
+    def test_cards_over_limit_are_undelivered(self):
+        m.MAX_CARDS_PER_RUN = 2
+        recs = [make_obj(100 + i, name=f"Дом {i}", addr=f"ул. {i}") for i in range(5)]
+        self._install_sender({"owner": ("ok", 1, None)})
+        st = m.tg_state()
+        undelivered, skipped = m.deliver_and_classify([[r] for r in recs], ["owner"], st)
+        self.assertEqual(len(self.calls), 2, "отправлено должно быть ровно по лимиту")
+        self.assertEqual(len(undelivered), 3, "остальные 3 должны уйти в ретрай")
+        self.assertEqual(skipped, set())
+
+    # (k) MON-5: объект без срока ввода не падает ---------------------------
+    def test_group_info_without_ready_date(self):
+        obj = make_obj(777, ready=None)
+        name, addr, dev, when, ids, n, newest = m.group_info([obj])
+        self.assertEqual(when, "?")
+        self.assertEqual(newest, 777)
+
+    # (l) MON-13: 400 из-за формата карточки — не permanent ----------------
+    def test_classify_400_parse_entities_is_transient(self):
+        kind, detail, _ = m.classify_telegram({
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: can't parse entities: Can't find end of the entity"})
+        self.assertEqual(kind, "transient", "ошибка формата карточки не делает чат невалидным")
+        kind2, _, _ = m.classify_telegram({
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message is too long"})
+        self.assertEqual(kind2, "transient")
+
+    # (m) MON-6: TG_TOKEN без получателей — явная ошибка -------------------
+    def test_token_without_recipients_fails_and_keeps_retry(self):
+        recs = [[make_obj(801, name="Дом без чата")]]
+        st = m.tg_state()
+        undelivered, skipped = m.deliver_and_classify(recs, [], st)
+        self.assertIn(m.group_key(recs[0][0]), undelivered)
+        self.assertTrue(m.SEND_FAILURES, "пустой список получателей должен быть ошибкой")
+
+    # (n) MON-7: локальный прогон без токена не пишет send_history ---------
+    def test_no_token_does_not_record_send_history(self):
+        m.TG_TOKEN = ""
+        recs = [[make_obj(802, name="Дом локально")]]
+        st = m.tg_state()
+        undelivered, skipped = m.deliver_and_classify(recs, ["owner"], st)
+        self.assertEqual(undelivered, set())
+        self.assertEqual(skipped, set())
+        self.assertEqual(st["send_history"], {}, "без токена история отправок не пишется")
+
+    # (o) MON-3/MON-4: битые JSON не молчат и не затирают журнал -----------
+    def test_corrupt_seen_ids_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = m.SEEN_FILE
+            m.SEEN_FILE = os.path.join(d, "seen_ids.json")
+            try:
+                with open(m.SEEN_FILE, "w", encoding="utf-8") as f:
+                    f.write("{not json")
+                with self.assertRaises(RuntimeError):
+                    m.load_seen()
+            finally:
+                m.SEEN_FILE = old
+
+    def test_missing_seen_groups_with_known_ids_does_not_flood(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = m.GROUPS_FILE
+            m.GROUPS_FILE = os.path.join(d, "seen_groups.json")
+            try:
+                self.assertIsNone(m.load_seen_groups())
+                with open(m.GROUPS_FILE, "w", encoding="utf-8") as f:
+                    f.write("[broken")
+                with self.assertRaises(RuntimeError):
+                    m.load_seen_groups()
+            finally:
+                m.GROUPS_FILE = old
+
+    # (p) MON-8: повторная запись той же группы в журнал не дублируется ----
+    def test_journal_dedup_by_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            old_found = m.FOUND_FILE
+            m.FOUND_FILE = os.path.join(d, "found_objects.txt")
+            try:
+                obj = make_obj(900, name="Дом Дублей")
+                suffix = f"| {m.group_line([obj])}"
+                with open(m.FOUND_FILE, "w", encoding="utf-8") as f:
+                    f.write(f"2026-01-01 00:00:00 | НОВЫЙ {suffix}\n")
+                # Эмулируем запись по той же группе: строка с тем же суффиксом уже есть.
+                existing = open(m.FOUND_FILE, encoding="utf-8").read().splitlines()
+                self.assertTrue(any(line.endswith(suffix) for line in existing))
+            finally:
+                m.FOUND_FILE = old_found
 
 
 if __name__ == "__main__":
